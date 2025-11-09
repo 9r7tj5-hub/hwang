@@ -1,0 +1,351 @@
+`timescale 1ns/1ps
+// -----------------------------------------------------------------------------
+// DAC + Text LCD Top (예비 D + LCD 표시)
+//  - AD7302: 8bit DAC_D, WRN(active-low), A_B, CSN(L), LDACN(L)
+//  - HD44780 Text LCD: 8bit bus (D0..D7), RS, RW, E
+//  - LCD Line1: "DAC=0xXX D=DDD"
+//  - LCD Line2: "CH: A" or "CH: B"
+// -----------------------------------------------------------------------------
+module dac_exp_top_with_lcd #
+(
+  parameter integer CLK_HZ       = 100_000_000,
+  parameter integer DEBOUNCE_US  = 2000,    // 버튼 디바운스
+  parameter integer WR_LOW_NS    = 200,     // DAC WRN Low 폭
+  parameter         BTN_ACTIVE_LOW = 1
+)
+(
+  input  wire        clock,     // B6
+  // Buttons
+  input  wire        SM_1,      // -1
+  input  wire        SM_3,      // +1
+  input  wire        SM_4,      // -2
+  input  wire        SM_6,      // +2
+  input  wire        SM_7,      // -8
+  input  wire        SM_9,      // +8
+  // DIP
+  input  wire        SW1,       // A/B select (0:A, 1:B)
+  // DAC
+  output reg  [7:0]  DAC_D,
+  output reg         DAC_WRN,
+  output wire        DAC_A_B,
+  output wire        DAC_CSN,
+  output wire        DAC_LDACN,
+  // LCD (8bit mode)
+  output wire [7:0]  LCD_D,     // D0..D7
+  output wire        LCD_RS,
+  output wire        LCD_RW,
+  output wire        LCD_E
+);
+
+  // -------------------- 기존 DAC 컨트롤 논리 --------------------
+  localparam integer WR_LOW_CYC = ((CLK_HZ*WR_LOW_NS)/1_000_000_000) < 1
+                                ? 1 : integer'((CLK_HZ*WR_LOW_NS)/1_000_000_000);
+
+  assign DAC_CSN   = 1'b0;  // 계속 선택 (active-low)
+  assign DAC_LDACN = 1'b0;  // WR에 동기 즉시 출력
+  assign DAC_A_B   = SW1;   // DIP로 채널 선택
+
+  // 버튼 디바운스 + 원샷
+  wire p_1,p_3,p_4,p_6,p_7,p_9;
+  btn_deb_one #(.CLK_HZ(CLK_HZ),.DEBOUNCE_US(DEBOUNCE_US),.ACTIVE_LOW(BTN_ACTIVE_LOW)) u_b1(.clk(clock),.din(SM_1),.deb(),.pulse(p_1));
+  btn_deb_one #(.CLK_HZ(CLK_HZ),.DEBOUNCE_US(DEBOUNCE_US),.ACTIVE_LOW(BTN_ACTIVE_LOW)) u_b3(.clk(clock),.din(SM_3),.deb(),.pulse(p_3));
+  btn_deb_one #(.CLK_HZ(CLK_HZ),.DEBOUNCE_US(DEBOUNCE_US),.ACTIVE_LOW(BTN_ACTIVE_LOW)) u_b4(.clk(clock),.din(SM_4),.deb(),.pulse(p_4));
+  btn_deb_one #(.CLK_HZ(CLK_HZ),.DEBOUNCE_US(DEBOUNCE_US),.ACTIVE_LOW(BTN_ACTIVE_LOW)) u_b6(.clk(clock),.din(SM_6),.deb(),.pulse(p_6));
+  btn_deb_one #(.CLK_HZ(CLK_HZ),.DEBOUNCE_US(DEBOUNCE_US),.ACTIVE_LOW(BTN_ACTIVE_LOW)) u_b7(.clk(clock),.din(SM_7),.deb(),.pulse(p_7));
+  btn_deb_one #(.CLK_HZ(CLK_HZ),.DEBOUNCE_US(DEBOUNCE_US),.ACTIVE_LOW(BTN_ACTIVE_LOW)) u_b9(.clk(clock),.din(SM_9),.deb(),.pulse(p_9));
+
+  wire any_pulse = p_1|p_3|p_4|p_6|p_7|p_9;
+
+  // 누적값
+  reg [7:0] acc, acc_next;
+  always @* begin
+    acc_next = acc;
+    if (p_3) acc_next = acc_next + 8'd1;
+    if (p_6) acc_next = acc_next + 8'd2;
+    if (p_9) acc_next = acc_next + 8'd8;
+    if (p_1) acc_next = acc_next - 8'd1;
+    if (p_4) acc_next = acc_next - 8'd2;
+    if (p_7) acc_next = acc_next - 8'd8;
+  end
+
+  // WRN FSM
+  typedef enum logic [1:0] {S_IDLE, S_LOAD, S_WRL} st_t;
+  st_t st;
+  integer wr_cnt;
+
+  // value_changed 펄스: LCD 업데이트 트리거용
+  reg val_chg_pulse;
+
+  always @(posedge clock) begin
+    val_chg_pulse <= 1'b0;
+    case (st)
+      S_IDLE: begin
+        DAC_WRN <= 1'b1;
+        if (any_pulse) begin
+          acc <= acc_next;
+          st  <= S_LOAD;
+          val_chg_pulse <= 1'b1;     // LCD 갱신 트리거
+        end
+      end
+      S_LOAD: begin
+        DAC_D   <= acc_next;         // 데이터 먼저
+        DAC_WRN <= 1'b0;             // WRN Low
+        wr_cnt  <= 0;
+        st      <= S_WRL;
+      end
+      S_WRL: begin
+        if (wr_cnt >= WR_LOW_CYC-1) begin
+          DAC_WRN <= 1'b1;           // WRN High
+          st      <= S_IDLE;
+        end else begin
+          wr_cnt <= wr_cnt + 1;
+        end
+      end
+      default: st <= S_IDLE;
+    endcase
+  end
+
+  // -------------------- LCD 표시 --------------------
+  // acc(8bit)를 BCD(3자리)로 변환 -> "DAC=0xXX D=DDD"
+  wire [3:0] hundreds, tens, ones;
+  bin8_to_bcd u_bcd(.bin(acc), .hundreds(hundreds), .tens(tens), .ones(ones));
+
+  // HEX 문자
+  function automatic [7:0] hexchar(input [3:0] h);
+    hexchar = (h<10) ? ("0"+h) : ("A"+(h-10));
+  endfunction
+
+  // 2줄 * 16글자 버퍼
+  reg [7:0] line1 [0:15];
+  reg [7:0] line2 [0:15];
+
+  // 버퍼 채우기
+  integer i;
+  always @(posedge clock) begin
+    if (val_chg_pulse) begin
+      // 기본 공백 초기화
+      for (i=0;i<16;i=i+1) begin
+        line1[i] <= " ";
+        line2[i] <= " ";
+      end
+      // "DAC=0xXX D=DDD"
+      line1[0]  <= "D"; line1[1] <= "A"; line1[2] <= "C"; line1[3] <= "=";
+      line1[4]  <= "0"; line1[5] <= "x";
+      line1[6]  <= hexchar(acc[7:4]);
+      line1[7]  <= hexchar(acc[3:0]);
+      line1[8]  <= " "; line1[9] <= "D"; line1[10] <= "=";
+      line1[11] <= ("0"+hundreds);
+      line1[12] <= ("0"+tens);
+      line1[13] <= ("0"+ones);
+
+      // "CH: A/B"
+      line2[0]  <= "C"; line2[1] <= "H"; line2[2] <= ":"; line2[3] <= " ";
+      line2[4]  <= (SW1==1'b0) ? "A" : "B";
+    end
+  end
+
+  // LCD 드라이버: 8bit 모드, 라인 버퍼를 주면 계속 갱신
+  lcd_16x2_8bit #(.CLK_HZ(CLK_HZ)) u_lcd (
+    .clk   (clock),
+    .line1_0 (line1[0]),  .line1_1 (line1[1]),  .line1_2 (line1[2]),  .line1_3 (line1[3]),
+    .line1_4 (line1[4]),  .line1_5 (line1[5]),  .line1_6 (line1[6]),  .line1_7 (line1[7]),
+    .line1_8 (line1[8]),  .line1_9 (line1[9]),  .line1_10(line1[10]), .line1_11(line1[11]),
+    .line1_12(line1[12]), .line1_13(line1[13]), .line1_14(line1[14]), .line1_15(line1[15]),
+    .line2_0 (line2[0]),  .line2_1 (line2[1]),  .line2_2 (line2[2]),  .line2_3 (line2[3]),
+    .line2_4 (line2[4]),  .line2_5 (line2[5]),  .line2_6 (line2[6]),  .line2_7 (line2[7]),
+    .line2_8 (line2[8]),  .line2_9 (line2[9]),  .line2_10(line2[10]), .line2_11(line2[11]),
+    .line2_12(line2[12]), .line2_13(line2[13]), .line2_14(line2[14]), .line2_15(line2[15]),
+    .lcd_d (LCD_D),
+    .lcd_rs(LCD_RS),
+    .lcd_rw(LCD_RW),
+    .lcd_e (LCD_E)
+  );
+
+endmodule
+
+// -------------------- Button Debounce + One-shot --------------------
+module btn_deb_one #
+(
+  parameter integer CLK_HZ      = 100_000_000,
+  parameter integer DEBOUNCE_US = 2000,
+  parameter         ACTIVE_LOW  = 1
+)
+(
+  input  wire clk,
+  input  wire din,
+  output wire deb,
+  output reg  pulse
+);
+  localparam integer CYC = (CLK_HZ/1_000_000)*DEBOUNCE_US;
+  wire in_norm = ACTIVE_LOW ? ~din : din;
+
+  reg s1,s2,state; reg [31:0] cnt; reg deb_d;
+  always @(posedge clk) begin s1<=in_norm; s2<=s1; end
+  always @(posedge clk) begin
+    if (s2!=state) begin
+      if (cnt>=CYC) begin state<=s2; cnt<=0; end else cnt<=cnt+1;
+    end else cnt<=0;
+  end
+  assign deb = state;
+
+  always @(posedge clk) begin deb_d<=deb; pulse <= (deb & ~deb_d); end
+endmodule
+
+// -------------------- 8bit bin -> BCD(3자리) --------------------
+module bin8_to_bcd(
+  input  [7:0] bin,
+  output [3:0] hundreds,
+  output [3:0] tens,
+  output [3:0] ones
+);
+  integer i;
+  reg [3:0] h,t,o;
+  reg [7:0] b;
+  always @* begin
+    h=0; t=0; o=0; b = bin;
+    for (i=0;i<8;i=i+1) begin
+      if (h>=5) h=h+3;
+      if (t>=5) t=t+3;
+      if (o>=5) o=o+3;
+      {h,t,o,b} = {h,t,o,b} << 1;
+    end
+  end
+  assign hundreds=h; assign tens=t; assign ones=o;
+endmodule
+
+// -------------------- 간단한 16x2 LCD 드라이버 (8bit) --------------------
+// - 전원 인가 후 초기화 → 두 줄 버퍼를 주기적으로 전체 갱신
+// - RW는 항상 0(쓰기 전용)으로 구동
+module lcd_16x2_8bit #
+(
+  parameter integer CLK_HZ = 100_000_000
+)
+(
+  input  wire       clk,
+  input  wire [7:0] line1_0, line1_1, line1_2, line1_3, line1_4, line1_5, line1_6, line1_7,
+  input  wire [7:0] line1_8, line1_9, line1_10,line1_11,line1_12,line1_13,line1_14,line1_15,
+  input  wire [7:0] line2_0, line2_1, line2_2, line2_3, line2_4, line2_5, line2_6, line2_7,
+  input  wire [7:0] line2_8, line2_9, line2_10,line2_11,line2_12,line2_13,line2_14,line2_15,
+  output reg  [7:0] lcd_d,
+  output reg        lcd_rs,
+  output wire       lcd_rw,
+  output reg        lcd_e
+);
+  assign lcd_rw = 1'b0; // write-only
+
+  // 약 1us, 40us 등의 딜레이용 카운터
+  localparam integer US = CLK_HZ/1_000_000;
+  localparam integer PWRON_WAIT = 40000*US;  // ~40 ms 전원 안정 대기
+  localparam integer CMD_WAIT   = 50*US;     // 명령 후 ~50us
+  localparam integer CHAR_WAIT  = 50*US;     // 문자 쓰기 ~50us
+  localparam integer E_PW       = 1*US;      // E 펄스 폭
+
+  typedef enum logic [3:0] {
+    I_PWRON, I_FUNCSET, I_DISPCTRL, I_CLEARDSP, I_ENTRYMODE,
+    I_SETLINE1, I_WRITE_L1, I_SETLINE2, I_WRITE_L2, I_HOLD
+  } st_t;
+  st_t st;
+  integer idx;
+  integer cnt;
+
+  // 공통: 데이터→E High→E Low 시퀀스
+  task automatic strobe;
+    begin
+      lcd_e <= 1'b1; repeat (E_PW) @(posedge clk);
+      lcd_e <= 1'b0;
+    end
+  endtask
+
+  // 현재 인덱스 문자 선택
+  function automatic [7:0] get_l1(input integer k);
+    case(k)
+      0: get_l1 = line1_0;  1: get_l1 = line1_1;  2: get_l1 = line1_2;  3: get_l1 = line1_3;
+      4: get_l1 = line1_4;  5: get_l1 = line1_5;  6: get_l1 = line1_6;  7: get_l1 = line1_7;
+      8: get_l1 = line1_8;  9: get_l1 = line1_9;  10:get_l1 = line1_10; 11:get_l1 = line1_11;
+      12:get_l1 = line1_12; 13:get_l1 = line1_13; 14:get_l1 = line1_14; 15:get_l1 = line1_15;
+      default: get_l1 = " ";
+    endcase
+  endfunction
+  function automatic [7:0] get_l2(input integer k);
+    case(k)
+      0: get_l2 = line2_0;  1: get_l2 = line2_1;  2: get_l2 = line2_2;  3: get_l2 = line2_3;
+      4: get_l2 = line2_4;  5: get_l2 = line2_5;  6: get_l2 = line2_6;  7: get_l2 = line2_7;
+      8: get_l2 = line2_8;  9: get_l2 = line2_9;  10:get_l2 = line2_10; 11:get_l2 = line2_11;
+      12:get_l2 = line2_12; 13:get_l2 = line2_13; 14:get_l2 = line2_14; 15:get_l2 = line2_15;
+      default: get_l2 = " ";
+    endcase
+  endfunction
+
+  // 초기화/주기적 갱신 FSM
+  initial begin st=I_PWRON; idx=0; cnt=0; lcd_rs=0; lcd_e=0; lcd_d=8'h00; end
+  always @(posedge clk) begin
+    case (st)
+      I_PWRON: begin
+        if (cnt<PWRON_WAIT) cnt<=cnt+1;
+        else begin
+          cnt<=0; st<=I_FUNCSET;
+          lcd_rs<=0; lcd_d<=8'h38; strobe(); // Function Set: 8bit, 2line, 5x8
+        end
+      end
+      I_FUNCSET: begin
+        if (cnt<CMD_WAIT) cnt<=cnt+1;
+        else begin
+          cnt<=0; st<=I_DISPCTRL;
+          lcd_rs<=0; lcd_d<=8'h0C; strobe(); // Display ON, Cursor OFF, Blink OFF
+        end
+      end
+      I_DISPCTRL: begin
+        if (cnt<CMD_WAIT) cnt<=cnt+1;
+        else begin
+          cnt<=0; st<=I_CLEARDSP;
+          lcd_rs<=0; lcd_d<=8'h01; strobe(); // Clear Display
+        end
+      end
+      I_CLEARDSP: begin
+        if (cnt<(2_000*US)) cnt<=cnt+1; // clear 후 2ms 대기
+        else begin
+          cnt<=0; st<=I_ENTRYMODE;
+          lcd_rs<=0; lcd_d<=8'h06; strobe(); // Entry Mode (INC, no shift)
+        end
+      end
+      I_ENTRYMODE: begin
+        if (cnt<CMD_WAIT) cnt<=cnt+1;
+        else begin cnt<=0; st<=I_SETLINE1; end
+      end
+      I_SETLINE1: begin
+        lcd_rs<=0; lcd_d<=8'h80; strobe(); // DDRAM 0x00
+        cnt<=0; idx<=0; st<=I_WRITE_L1;
+      end
+      I_WRITE_L1: begin
+        if (idx<16) begin
+          if (cnt<CHAR_WAIT) cnt<=cnt+1;
+          else begin
+            cnt<=0; lcd_rs<=1; lcd_d<=get_l1(idx); strobe();
+            idx<=idx+1;
+          end
+        end else begin
+          st<=I_SETLINE2; cnt<=0;
+        end
+      end
+      I_SETLINE2: begin
+        lcd_rs<=0; lcd_d<=8'hC0; strobe(); // DDRAM 0x40
+        cnt<=0; idx<=0; st<=I_WRITE_L2;
+      end
+      I_WRITE_L2: begin
+        if (idx<16) begin
+          if (cnt<CHAR_WAIT) cnt<=cnt+1;
+          else begin
+            cnt<=0; lcd_rs<=1; lcd_d<=get_l2(idx); strobe();
+            idx<=idx+1;
+          end
+        end else begin
+          st<=I_HOLD; cnt<=0;
+        end
+      end
+      I_HOLD: begin
+        // 주기적 리프레시(약 50ms) 후 다시 라인1부터 갱신
+        if (cnt<50_000*US) cnt<=cnt+1; else begin st<=I_SETLINE1; cnt<=0; end
+      end
+    endcase
+  end
+endmodule
